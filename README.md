@@ -3,7 +3,7 @@
 Turn any folder of local music files or exported song list into a YouTube Music playlist.
 
 `echo-crate` handles the entire workflow in one tool:
-1. **Extract** song names from a local Music folder (`.mp3`, `.m4a`, `.flac`, `.wav`, `.aac`, `.ogg`, `.opus`, `.wma`), Word document (`.docx`), spreadsheet (`.csv`), M3U playlist (`.m3u` / `.m3u8`), or text file into a clean `songs.txt`.
+1. **Extract** song names directly from your music folders (reading embedded ID3/MP4/FLAC metadata tags with automatic filename fallback), `.zip` archives, Apple Music / iTunes `.xml` exports, Word tables (`.docx`), spreadsheets (`.csv`), M3U playlists (`.m3u` / `.m3u8`), or text files into a clean `songs.txt`.
 2. **Sign in** once using your browser's YouTube Music request headers.
 3. **Sync** every unique song to a YouTube Music playlist in crash-safe batches that resume automatically if interrupted.
 
@@ -53,11 +53,16 @@ If your internet drops or you press `Ctrl+C`, run `echo-crate` again later and i
 Power users can run each stage independently.
 
 ### 1. Extract songs into a clean file
-Scan a local music folder (including subfolders) or convert an existing export into `songs.txt` or `songs.csv`:
+Scan one or more local music folders (including subfolders), audio files, `.zip` archives, or library exports into `songs.txt` or `songs.csv`. When scanning audio files, `echo-crate` reads embedded `Artist` and `Title` tags (ID3, MP4, FLAC, OGG, WAV, WMA) first and falls back to cleaning filenames when tags are missing:
 
 ```bash
-# Scan a local music directory
+# Scan one or more local music directories (reads embedded tags + filenames)
 echo-crate extract ~/Music -o songs.txt
+echo-crate extract ~/Music /media/usb/Tracks -o songs.txt
+
+# Scan a zipped music folder or Apple Music / iTunes XML export
+echo-crate extract phone_music.zip -o songs.txt
+echo-crate extract Library.xml -o songs.txt
 
 # Convert a Word table, spreadsheet, or M3U playlist
 echo-crate extract catalog.docx -o songs.txt
@@ -65,7 +70,7 @@ echo-crate extract library.csv -o songs.txt
 echo-crate extract favorites.m3u8 -o songs.csv
 ```
 
-Pass `--raw` to skip filename cleaning, or `--preview 25` to inspect the first 25 extracted tracks.
+Pass `--filename-only` to skip reading embedded tags, `--raw` to keep uncleaned names, or `--preview 25` to inspect the first 25 extracted tracks.
 
 ### 2. Set up YouTube Music authentication
 ```bash

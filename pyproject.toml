@@ -21,6 +21,7 @@ classifiers = [
     "Topic :: Multimedia :: Sound/Audio",
 ]
 dependencies = [
+    "tinytag>=2.0.0",
     "ytmusicapi>=1.10.0",
 ]
 

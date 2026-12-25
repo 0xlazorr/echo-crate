@@ -109,6 +109,53 @@ def test_extract_catalog_to_file_and_cli_extract(tmp_path: Path) -> None:
     ]
 
 
+def test_extract_reads_embedded_tags_zip_and_itunes_xml(tmp_path: Path, monkeypatch) -> None:
+    import plistlib
+    from types import SimpleNamespace
+    import echo_crate.parser as parser_mod
+
+    music_dir = tmp_path / "tagged_music"
+    music_dir.mkdir()
+    tagged_file = music_dir / "track04_random.mp3"
+    tagged_file.write_bytes(b"fake-mp3")
+    untagged_file = music_dir / "02_Fallback_Artist_-_Fallback_Song.mp3"
+    untagged_file.write_bytes(b"fake-mp3")
+
+    def fake_get(path):
+        if Path(path).name == "track04_random.mp3":
+            return SimpleNamespace(title="Midnight Signal", artist="Synth Runner", albumartist=None)
+        return SimpleNamespace(title=None, artist=None, albumartist=None)
+
+    monkeypatch.setattr(parser_mod.TinyTag, "get", staticmethod(fake_get))
+
+    zip_file = tmp_path / "backup.zip"
+    with zipfile.ZipFile(zip_file, "w") as zf:
+        zf.writestr("Music/01_Zip_Artist_-_Zip_Track.m4a", b"")
+        zf.writestr("__MACOSX/._hidden.m4a", b"")
+
+    xml_file = tmp_path / "Library.xml"
+    xml_file.write_bytes(
+        plistlib.dumps(
+            {
+                "Tracks": {
+                    "101": {"Name": "XML Ballad", "Artist": "XML Band"},
+                }
+            }
+        )
+    )
+
+    out_txt = tmp_path / "combined.txt"
+    report = extract_catalog_to_file([music_dir, zip_file, xml_file], out_txt)
+    assert report.tags_used == 1
+    assert report.filenames_used == 2
+    assert out_txt.read_text(encoding="utf-8").splitlines() == [
+        "Fallback Artist Fallback Song",
+        "Synth Runner - Midnight Signal",
+        "Zip Artist Zip Track",
+        "XML Band - XML Ballad",
+    ]
+
+
 def test_normalize_pasted_headers_strips_chrome_decoded_and_trailing_notes() -> None:
     raw = (
         "cookie\n"

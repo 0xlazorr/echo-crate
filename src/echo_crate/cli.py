@@ -137,17 +137,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     extract_parser = sub.add_parser(
         "extract",
-        help="Scan a music folder or export file and write a clean songs.txt (or .csv) list.",
+        help="Scan music folders, audio files, zip archives, or exports into a clean songs.txt (or .csv).",
     )
     extract_parser.add_argument(
-        "source",
-        help="Music folder path or export file (.docx, .csv, .m3u/.m3u8, .txt).",
+        "sources",
+        nargs="+",
+        help="One or more music folders, audio files, .zip archives, or export files (.xml, .docx, .csv, .m3u/.m3u8, .txt).",
     )
     extract_parser.add_argument(
         "--output",
         "-o",
         default=DEFAULT_INPUT,
         help=f"Output song list path (.txt or .csv). Default: {DEFAULT_INPUT}",
+    )
+    extract_parser.add_argument(
+        "--filename-only",
+        action="store_true",
+        help="Skip embedded audio metadata tags (ID3/MP4/FLAC) and extract from filenames only.",
     )
     extract_parser.add_argument(
         "--raw",
@@ -202,17 +208,28 @@ def print_summary(session: SyncSession) -> None:
 
 
 def run_extract(args: argparse.Namespace) -> int:
-    source = Path(args.source).expanduser()
-    if not source.exists():
-        print(f"Source not found: {source}", file=sys.stderr)
+    sources = [Path(s).expanduser() for s in args.sources]
+    missing = [str(s) for s in sources if not s.exists()]
+    if missing:
+        print(f"Source not found: {', '.join(missing)}", file=sys.stderr)
         return 1
 
-    report = extract_catalog_to_file(source, args.output, raw=args.raw)
+    report = extract_catalog_to_file(
+        sources,
+        args.output,
+        raw=args.raw,
+        prefer_tags=not args.filename_only,
+    )
     print(f"Extracted {report.written_count} unique tracks -> {report.output}")
     print(
         f"Stats: raw={report.raw_count} | junk_filtered={report.junk_dropped} | "
         f"duplicates_removed={report.duplicates_removed}"
     )
+    if report.tags_used or report.filenames_used:
+        print(
+            f"Metadata source: embedded_tags={report.tags_used} | "
+            f"filenames={report.filenames_used}"
+        )
     if report.formats_found:
         fmt_summary = ", ".join(f"{k}: {v}" for k, v in sorted(report.formats_found.items()))
         print(f"Audio formats found: {fmt_summary}")

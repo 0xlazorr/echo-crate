@@ -1,9 +1,10 @@
-"""Catalog ingestion, extraction, and universal filename sanitization."""
+"""Catalog ingestion, audio metadata extraction, and universal filename sanitization."""
 
 from __future__ import annotations
 
 import csv
 import os
+import plistlib
 import re
 import unicodedata
 import urllib.parse
@@ -12,6 +13,9 @@ import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Sequence
+
+from tinytag import TinyTag
 
 AUDIO_EXTENSIONS = {
     ".mp3",
@@ -72,7 +76,7 @@ PRESERVE_CAMEL_TOKENS = {
 # - Disc-track pairs ("1-02 Song", "2.05. Song")
 # - Explicit punctuation separators ("10. Song", "16 - Song", "04_Song")
 # Plain unpadded numbers followed by a space ("21 Savage", "50 Cent", "7 rings",
-# "98 Degrees", "3 Doors Down") are intentionally preserved.
+# "98 Degrees", "3 Doors Down") are preserved.
 LEADING_TRACK_NUM_RE = re.compile(
     r"^(?:"
     r"0\d{1,3}[\s._-]+|"
@@ -83,7 +87,6 @@ LEADING_TRACK_NUM_RE = re.compile(
     r")(?=\S)"
 )
 
-# Generic download site watermarks & domains (e.g. [www.example.com], (music.site.net), site.co.uk)
 GENERIC_DOMAIN_RE = re.compile(
     r"(?:[\[\(\s._-])*"
     r"(?:(?:www|music|movies|dl|cdn)\.)?"
@@ -154,14 +157,16 @@ POST_SPLIT_NOISE_PATTERNS = [
 
 @dataclass
 class ExtractionReport:
-    """Summary returned when extracting a catalog to a clean file."""
+    """Summary returned when extracting one or more music sources to a clean song file."""
 
-    source: Path
+    sources: list[Path]
     output: Path
     raw_count: int
     junk_dropped: int
     duplicates_removed: int
     written_count: int
+    tags_used: int = 0
+    filenames_used: int = 0
     formats_found: dict[str, int] = field(default_factory=dict)
 
 
@@ -204,14 +209,9 @@ def clean_title(raw: str) -> str:
     s = unicodedata.normalize("NFC", urllib.parse.unquote(raw)).strip()
     originally_no_spaces = " " not in s
 
-    # Strip trailing duplicate markers (-1, -2, -1-1) without breaking ISO dates (2007-04-03)
     s = re.sub(r"(?<!\d{4}-\d{2})(?:-[12])+$", "", s)
     s = re.sub(r"\s*\(\d+\)\s*$", "", s)
-
-    # Strip download site domains and URLs
     s = GENERIC_DOMAIN_RE.sub(" ", s)
-
-    # Strip unambiguous leading track numbers while preserving numeric artist/song names
     s = LEADING_TRACK_NUM_RE.sub("", s)
 
     for pat in NOISE_PATTERNS:
@@ -240,6 +240,23 @@ def clean_title(raw: str) -> str:
     s = re.sub(r"\s*-\s*(?:-\s*)+", " - ", s)
     s = re.sub(r"\s+", " ", s).strip(" -–—.,")
     return s
+
+
+def read_audio_tag(filepath: Path) -> str | None:
+    """Extract 'Artist - Title' (or 'Title') from embedded audio metadata tags via TinyTag."""
+    try:
+        tag = TinyTag.get(filepath)
+    except Exception:
+        return None
+    title = (tag.title or "").strip()
+    artist = (tag.artist or tag.albumartist or "").strip()
+    if title and artist:
+        if artist.lower() in title.lower():
+            return title
+        return f"{artist} - {title}"
+    if title:
+        return title
+    return None
 
 
 def _read_docx(filepath: Path) -> list[str]:
@@ -322,23 +339,82 @@ def _read_m3u(filepath: Path) -> list[str]:
     return titles
 
 
-def _read_directory(dirpath: Path) -> tuple[list[str], dict[str, int]]:
+def _read_itunes_xml(filepath: Path) -> list[str]:
+    """Read track Artist + Name entries from an Apple Music / iTunes Library XML export."""
+    with filepath.open("rb") as f:
+        plist = plistlib.load(f)
+    tracks = plist.get("Tracks") if isinstance(plist, dict) else None
+    if not isinstance(tracks, dict):
+        return []
+    titles: list[str] = []
+    for meta in tracks.values():
+        if not isinstance(meta, dict):
+            continue
+        name = str(meta.get("Name") or "").strip()
+        artist = str(meta.get("Artist") or "").strip()
+        if artist and name:
+            titles.append(f"{artist} - {name}")
+        elif name:
+            titles.append(name)
+    return titles
+
+
+def _read_zip(filepath: Path) -> tuple[list[str], dict[str, int]]:
     titles: list[str] = []
     formats: Counter[str] = Counter()
-    for path in sorted(dirpath.rglob("*")):
-        if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS:
-            titles.append(path.stem)
-            formats[path.suffix.lower().lstrip(".").upper()] += 1
+    with zipfile.ZipFile(filepath) as zf:
+        for name in sorted(zf.namelist()):
+            entry = Path(name)
+            if entry.name.startswith(".") or "__MACOSX" in entry.parts:
+                continue
+            if entry.suffix.lower() in AUDIO_EXTENSIONS:
+                titles.append(entry.stem)
+                formats[entry.suffix.lower().lstrip(".").upper()] += 1
     return titles, dict(formats)
 
 
-def read_raw_entries(source: str | os.PathLike[str]) -> list[str]:
-    """Read raw track strings from a directory or .txt, .docx, .csv, or .m3u/.m3u8 file."""
-    path = Path(source)
+def _read_directory(
+    dirpath: Path, *, prefer_tags: bool = True
+) -> tuple[list[str], dict[str, int], int, int]:
+    titles: list[str] = []
+    formats: Counter[str] = Counter()
+    tags_used = 0
+    filenames_used = 0
+
+    for path in sorted(dirpath.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in AUDIO_EXTENSIONS:
+            continue
+        formats[path.suffix.lower().lstrip(".").upper()] += 1
+        tag_title = read_audio_tag(path) if prefer_tags else None
+        if tag_title:
+            titles.append(tag_title)
+            tags_used += 1
+        else:
+            titles.append(path.stem)
+            filenames_used += 1
+    return titles, dict(formats), tags_used, filenames_used
+
+
+def read_raw_entries(
+    source: str | os.PathLike[str],
+    *,
+    prefer_tags: bool = True,
+) -> list[str]:
+    """Read raw track strings from a folder, audio file, .zip, .xml, .docx, .csv, .m3u, or .txt."""
+    path = Path(source).expanduser()
     if path.is_dir():
-        titles, _ = _read_directory(path)
+        titles, _, _, _ = _read_directory(path, prefer_tags=prefer_tags)
         return titles
+
     suffix = path.suffix.lower()
+    if suffix in AUDIO_EXTENSIONS:
+        tag_title = read_audio_tag(path) if prefer_tags else None
+        return [tag_title or path.stem]
+    if suffix == ".zip":
+        titles, _ = _read_zip(path)
+        return titles
+    if suffix == ".xml":
+        return _read_itunes_xml(path)
     if suffix == ".docx":
         return _read_docx(path)
     if suffix == ".csv":
@@ -349,11 +425,15 @@ def read_raw_entries(source: str | os.PathLike[str]) -> list[str]:
         return [line.strip() for line in f]
 
 
-def parse_catalog(source: str | os.PathLike[str]) -> list[str]:
+def parse_catalog(
+    source: str | os.PathLike[str],
+    *,
+    prefer_tags: bool = True,
+) -> list[str]:
     """Load, filter, sanitize, and case-insensitively deduplicate tracks from any supported source."""
     seen: set[str] = set()
     cleaned_songs: list[str] = []
-    for raw_line in read_raw_entries(source):
+    for raw_line in read_raw_entries(source, prefer_tags=prefer_tags):
         line = raw_line.strip()
         if is_junk(line):
             continue
@@ -368,23 +448,51 @@ def parse_catalog(source: str | os.PathLike[str]) -> list[str]:
 
 
 def extract_catalog_to_file(
-    source: str | os.PathLike[str],
+    sources: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
     output: str | os.PathLike[str],
     *,
     raw: bool = False,
+    prefer_tags: bool = True,
 ) -> ExtractionReport:
     """
-    Scan a music folder or convert an export file (.docx, .csv, .m3u/.m3u8, .txt)
-    into a clean newline-delimited songs.txt (or .csv) file ready for review or sync.
+    Extract song names directly from one or more music folders, audio files, zip archives,
+    iTunes/Apple Music XML files, Word docs, CSVs, M3U playlists, or text dumps into a
+    clean songs.txt (or .csv) file ready for review or syncing.
     """
-    src_path = Path(source).expanduser()
-    out_path = Path(output).expanduser()
-
-    formats_found: dict[str, int] = {}
-    if src_path.is_dir():
-        raw_entries, formats_found = _read_directory(src_path)
+    if isinstance(sources, (str, os.PathLike)):
+        src_paths = [Path(sources).expanduser()]
     else:
-        raw_entries = read_raw_entries(src_path)
+        src_paths = [Path(s).expanduser() for s in sources]
+
+    out_path = Path(output).expanduser()
+    raw_entries: list[str] = []
+    formats_found: Counter[str] = Counter()
+    tags_used = 0
+    filenames_used = 0
+
+    for src_path in src_paths:
+        if src_path.is_dir():
+            entries, fmts, t_used, f_used = _read_directory(src_path, prefer_tags=prefer_tags)
+            raw_entries.extend(entries)
+            formats_found.update(fmts)
+            tags_used += t_used
+            filenames_used += f_used
+        elif src_path.suffix.lower() == ".zip":
+            entries, fmts = _read_zip(src_path)
+            raw_entries.extend(entries)
+            formats_found.update(fmts)
+            filenames_used += len(entries)
+        elif src_path.suffix.lower() in AUDIO_EXTENSIONS:
+            formats_found[src_path.suffix.lower().lstrip(".").upper()] += 1
+            tag_title = read_audio_tag(src_path) if prefer_tags else None
+            if tag_title:
+                raw_entries.append(tag_title)
+                tags_used += 1
+            else:
+                raw_entries.append(src_path.stem)
+                filenames_used += 1
+        else:
+            raw_entries.extend(read_raw_entries(src_path, prefer_tags=prefer_tags))
 
     junk_dropped = 0
     duplicates_removed = 0
@@ -429,11 +537,13 @@ def extract_catalog_to_file(
         out_path.write_text("\n".join(results) + ("\n" if results else ""), encoding="utf-8")
 
     return ExtractionReport(
-        source=src_path,
+        sources=src_paths,
         output=out_path,
         raw_count=len(raw_entries),
         junk_dropped=junk_dropped,
         duplicates_removed=duplicates_removed,
         written_count=len(results),
-        formats_found=formats_found,
+        tags_used=tags_used,
+        filenames_used=filenames_used,
+        formats_found=dict(formats_found),
     )
