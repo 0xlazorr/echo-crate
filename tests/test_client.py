@@ -3,8 +3,43 @@
 from pathlib import Path
 from typing import Any
 
-from echo_crate.client import flush_matched_tracks
+from echo_crate.client import find_track, flush_matched_tracks, score_search_candidate
 from echo_crate.fsm import SyncSession, TrackRecord, TrackState
+
+
+class FakeSearchYT:
+    def __init__(self, responses: dict[str, list[dict[str, Any]]]) -> None:
+        self.responses = responses
+
+    def search(self, query: str, filter: str = "songs", limit: int = 5) -> list[dict[str, Any]]:
+        return self.responses.get(filter, [])
+
+
+def test_find_track_scores_relevance_and_rejects_unrelated_fallbacks() -> None:
+    # Exact match is rank 1 after a null videoId item, followed by an unrelated song
+    yt = FakeSearchYT(
+        {
+            "songs": [
+                {"videoId": None, "title": "Midnight Drive", "artists": [{"name": "Synth Band"}]},
+                {"videoId": "wrong_rel", "title": "Completely Different", "artists": [{"name": "Other"}]},
+                {"videoId": "exact_vid", "title": "Midnight Drive", "artists": [{"name": "Synth Band"}]},
+            ],
+            "videos": [],
+        }
+    )
+    assert find_track(yt, "Synth Band Midnight Drive", max_retries=1) == "exact_vid"
+
+    # When only unrelated tracks come back, reject rather than adding the wrong song
+    yt_bad = FakeSearchYT(
+        {
+            "songs": [
+                {"videoId": "wrong_1", "title": "Unrelated Pop", "artists": [{"name": "Someone Else"}]},
+            ],
+            "videos": [],
+        }
+    )
+    assert find_track(yt_bad, "Synth Band Midnight Drive", max_retries=1) is None
+    assert score_search_candidate("Synth Band Midnight Drive", {"title": "Midnight Drive", "artists": [{"name": "Synth Band"}]}) > 0.9
 
 
 class FakeYTMusic:

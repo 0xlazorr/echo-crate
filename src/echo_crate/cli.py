@@ -545,6 +545,9 @@ def run_sync(args: argparse.Namespace) -> int:
     if not stop_requested and session.state in (SessionState.PLAYLIST_READY, SessionState.FLUSHING):
         session.transition(SessionState.RUNNING)
 
+    # Use a dedicated unauthenticated client for search so personalized/region-gated
+    # overlays on signed-in accounts never distort search ranking or null out top results.
+    yt_search = YTMusic()
     pending_batch: list[TrackRecord] = []
     total = len(songs)
     processed_this_run = 0
@@ -570,7 +573,7 @@ def run_sync(args: argparse.Namespace) -> int:
                 print(f"[{idx}/{total}] Re-queued failed add: {song}", flush=True)
             else:
                 rec.transition(TrackState.SEARCHING)
-                video_id = find_track(yt, song)
+                video_id = find_track(yt_search, song)
                 if not video_id:
                     rec.transition(TrackState.UNMATCHED)
                     print(f"[{idx}/{total}] No match: {song}", flush=True)

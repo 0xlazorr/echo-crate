@@ -1,8 +1,9 @@
-"""YouTube Music search, remote deduplication, and bisected batch writes."""
+"""YouTube Music search with relevance scoring, remote deduplication, and bisected writes."""
 
 from __future__ import annotations
 
 import random
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,37 @@ from echo_crate.store import save_progress
 
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_BATCH_DELAY = 1.5
+MIN_MATCH_SCORE = 0.25
+
+_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+_STOP_WORDS = {"ft", "feat", "featuring", "the", "and", "official", "video", "audio", "remix"}
+
+
+def _tokenize(text: str) -> set[str]:
+    return {tok for tok in _TOKEN_RE.findall(text.lower()) if tok not in _STOP_WORDS}
+
+
+def score_search_candidate(query: str, item: dict[str, Any]) -> float:
+    """
+    Score a YouTube Music search candidate against the query using token overlap across
+    candidate title + artist names. Prevents blind fallback to unrelated recommended tracks.
+    """
+    title = str(item.get("title") or "")
+    artists = " ".join(
+        str(a.get("name") or "") for a in (item.get("artists") or []) if isinstance(a, dict)
+    )
+    q_tokens = _tokenize(query)
+    c_tokens = _tokenize(f"{title} {artists}")
+    if not q_tokens:
+        return 1.0 if title else 0.0
+    if not c_tokens:
+        return 0.0
+
+    overlap = len(q_tokens & c_tokens) / len(q_tokens)
+    # Small bonus if exact song title tokens are covered cleanly
+    title_tokens = _tokenize(title)
+    title_overlap = len(q_tokens & title_tokens) / max(1, len(title_tokens)) if title_tokens else 0.0
+    return (0.75 * overlap) + (0.25 * title_overlap)
 
 
 def is_auth_error(exc: Exception) -> bool:
@@ -41,16 +73,39 @@ def _sleep_backoff(attempt: int) -> None:
     time.sleep(base + jitter)
 
 
-def find_track(yt: YTMusic, query: str, *, max_retries: int = DEFAULT_MAX_RETRIES) -> str | None:
-    """Resolve a cleaned query to a YouTube Music videoId (songs first, then videos)."""
+def find_track(
+    yt_search: YTMusic,
+    query: str,
+    *,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    min_score: float = MIN_MATCH_SCORE,
+) -> str | None:
+    """
+    Resolve a cleaned query to the best-matching YouTube Music videoId.
+
+    Important: Pass an unauthenticated `YTMusic()` client for searching. Authenticated
+    search endpoints on free/regional accounts can return null videoIds for top song
+    matches or reorder results with personalized recommendations.
+    """
+    best_vid: str | None = None
+    best_score = -1.0
+
     for search_filter in ("songs", "videos"):
         for attempt in range(max_retries):
             try:
-                results = yt.search(query, filter=search_filter, limit=3)
-                for item in results or []:
+                results = yt_search.search(query, filter=search_filter, limit=5) or []
+                for rank, item in enumerate(results):
                     vid = item.get("videoId")
-                    if isinstance(vid, str) and vid:
-                        return vid
+                    if not isinstance(vid, str) or not vid:
+                        continue
+                    score = score_search_candidate(query, item)
+                    # Slight tie-breaker favoring songs over videos and higher search rank
+                    adjusted = score + (0.05 if search_filter == "songs" else 0.0) - (rank * 0.01)
+                    if adjusted > best_score:
+                        best_score = adjusted
+                        best_vid = vid
+                if best_vid is not None and best_score >= 0.65:
+                    return best_vid
                 break
             except Exception as exc:
                 if is_auth_error(exc):
@@ -58,6 +113,9 @@ def find_track(yt: YTMusic, query: str, *, max_retries: int = DEFAULT_MAX_RETRIE
                 if attempt + 1 >= max_retries:
                     raise
                 _sleep_backoff(attempt)
+
+    if best_vid is not None and best_score >= min_score:
+        return best_vid
     return None
 
 
